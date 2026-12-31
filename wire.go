@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	"github.com/stackql/psql-wire/internal/buffer"
@@ -39,6 +40,10 @@ func NewServer(options ...OptionFn) (*Server, error) {
 	for _, option := range options {
 		option(srv)
 	}
+	srv.baseCtx, srv.cancelBase = context.WithCancel(context.Background())
+	if srv.maxConnections > 0 {
+		srv.connSlots = make(chan struct{}, srv.maxConnections)
+	}
 
 	return srv, nil
 }
@@ -60,6 +65,13 @@ type Server struct {
 	isCaptureDebug    bool
 	closer            chan struct{}
 	sundryConfig      map[string]interface{}
+	maxConnections    int
+	connSlots         chan struct{}
+	handshakeTimeout  time.Duration
+	idleTimeout       time.Duration
+	statementTimeout  time.Duration
+	baseCtx           context.Context
+	cancelBase        context.CancelFunc
 }
 
 func (srv *Server) CreateSQLBackend() (sqlbackend.ISQLBackend, error) {
@@ -111,12 +123,20 @@ func (srv *Server) Serve(listener net.Listener) error {
 
 		srv.wg.Add(1)
 
+		if !srv.admit() {
+			go func() {
+				defer srv.wg.Done()
+				srv.rejectConnection(conn)
+			}()
+			continue
+		}
+
 		go func() {
 			defer srv.wg.Done()
-			ctx := context.Background()
-			err = srv.serve(ctx, conn)
-			if err != nil {
-				srv.logger.Error("an unexpected error got returned while serving a client connection", zap.Error(err))
+			defer srv.release()
+			defer srv.recoverConnection(conn)
+			if serveErr := srv.serve(srv.connectionContext(), conn); serveErr != nil {
+				srv.logger.Error("an unexpected error got returned while serving a client connection", zap.Error(serveErr))
 			}
 		}()
 	}
@@ -128,6 +148,7 @@ func (srv *Server) serve(ctx context.Context, conn net.Conn) error {
 
 	srv.logger.Debug("serving a new client connection")
 
+	srv.withHandshakeDeadline(conn)
 	conn, version, reader, err := srv.Handshake(conn)
 	if err != nil {
 		return err
@@ -156,11 +177,14 @@ func (srv *Server) serve(ctx context.Context, conn net.Conn) error {
 	if err != nil {
 		return err
 	}
+	srv.clearHandshakeDeadline(conn)
 
 	sqlBackend, err := srv.CreateSQLBackend()
 
 	if err != nil {
 		srv.logger.Debugf("no sql backend found, using default backend\n")
+	} else {
+		defer closeBackend(sqlBackend)
 	}
 
 	cn := NewSQLConnection(
@@ -175,8 +199,11 @@ func (srv *Server) serve(ctx context.Context, conn net.Conn) error {
 	return srv.consumeCommands(ctx, cn)
 }
 
-// Close gracefully closes the underlaying Postgres server.
+// Close gracefully closes the underlaying Postgres server. Running statements are cancelled.
 func (srv *Server) Close() error {
+	if srv.cancelBase != nil {
+		srv.cancelBase()
+	}
 	close(srv.closer)
 	srv.wg.Wait()
 	return nil
