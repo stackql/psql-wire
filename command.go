@@ -56,9 +56,13 @@ func (srv *Server) consumeCommands(ctx context.Context, conn SQLConnection) (err
 	inErrorState := false
 
 	for {
-		t, length, err := conn.ReadTypedMsg()
+		t, length, err := srv.readCommand(conn)
 		if err == io.EOF {
 			return nil
+		}
+		if isTimeout(err) {
+			srv.logger.Debug("closing idle client connection")
+			return srv.terminateIdleSession(conn)
 		}
 
 		// NOTE(Jeroen): we could recover from this scenario
@@ -145,7 +149,8 @@ func (srv *Server) handleMessageSizeExceeded(reader buffer.Reader, writer buffer
 // For the extended query protocol, ReadyForQuery is NOT sent after each message.
 // It is only sent by handleSync (after Sync) and handleSimpleQuery (after SimpleQuery).
 func (srv *Server) handleCommand(ctx context.Context, conn SQLConnection, t types.ClientMessage) (err error) {
-	ctx, cancel := context.WithCancel(ctx)
+	defer srv.recoverRequest(conn, t, &err)
+	ctx, cancel := srv.statementContext(ctx, t)
 	defer cancel()
 
 	switch t {
@@ -227,7 +232,7 @@ func (srv *Server) handleSimpleQuery(ctx context.Context, cn SQLConnection) erro
 			}
 			rdr, err := cn.HandleSimpleQuery(ctx, q)
 			if err != nil {
-				ErrorCode(cn, err)
+				ErrorCode(cn, statementError(ctx, err))
 				return readyForQuery(cn, types.ServerIdle)
 			}
 			dw := &dataWriter{
@@ -236,7 +241,7 @@ func (srv *Server) handleSimpleQuery(ctx context.Context, cn SQLConnection) erro
 			}
 			err = srv.writeSQLResultStream(rdr, dw, nil)
 			if err != nil {
-				if writeErr := ErrorCode(cn, err); writeErr != nil {
+				if writeErr := ErrorCode(cn, statementError(ctx, err)); writeErr != nil {
 					return writeErr
 				}
 				return readyForQuery(cn, types.ServerIdle)
@@ -255,7 +260,7 @@ func (srv *Server) handleSimpleQuery(ctx context.Context, cn SQLConnection) erro
 	})
 
 	if err != nil {
-		ErrorCode(cn, err)
+		ErrorCode(cn, statementError(ctx, err))
 		return readyForQuery(cn, types.ServerIdle)
 	}
 

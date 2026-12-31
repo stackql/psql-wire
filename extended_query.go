@@ -293,7 +293,7 @@ func (srv *Server) handleExecute(ctx context.Context, conn SQLConnection) error 
 		maxRows,
 	)
 	if err != nil {
-		return extendedError(conn, err)
+		return extendedError(conn, statementError(ctx, err))
 	}
 
 	if rdr == nil {
@@ -309,7 +309,7 @@ func (srv *Server) handleExecute(ctx context.Context, conn SQLConnection) error 
 
 	err = srv.writeSQLResultStream(rdr, dw, portal.ResultFormats)
 	if err != nil {
-		return extendedError(conn, err)
+		return extendedError(conn, statementError(ctx, err))
 	}
 	return dw.Complete(conn.GetDebugStr(), "OK")
 }
