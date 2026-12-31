@@ -221,37 +221,21 @@ func (srv *Server) handleSimpleQuery(ctx context.Context, cn SQLConnection) erro
 		if err != nil {
 			return err
 		}
-		for i, q := range qArr {
-			if q == "" {
-				if i == len(qArr)-1 {
-					// trailing semicolon, ignore
-					commandComplete(cn, "OK")
-					return readyForQuery(cn, types.ServerIdle)
-				}
+		// Every statement in the message runs in order; the first failure
+		// ends the message and a single ReadyForQuery closes it.
+		for _, q := range qArr {
+			if isEmptyQuery(q) {
 				continue
 			}
-			rdr, err := cn.HandleSimpleQuery(ctx, q)
-			if err != nil {
-				ErrorCode(cn, statementError(ctx, err))
-				return readyForQuery(cn, types.ServerIdle)
+			completed, connErr := srv.runSimpleStatement(ctx, cn, q)
+			if connErr != nil {
+				return connErr
 			}
-			dw := &dataWriter{
-				ctx:    ctx,
-				client: cn,
+			if !completed {
+				break
 			}
-			err = srv.writeSQLResultStream(rdr, dw, nil)
-			if err != nil {
-				if writeErr := ErrorCode(cn, statementError(ctx, err)); writeErr != nil {
-					return writeErr
-				}
-				return readyForQuery(cn, types.ServerIdle)
-			}
-			err = dw.Complete(cn.GetDebugStr(), "OK")
-			if err != nil {
-				return err
-			}
-			return readyForQuery(cn, types.ServerIdle)
 		}
+		return readyForQuery(cn, types.ServerIdle)
 	}
 
 	err = srv.SimpleQuery(ctx, query, &dataWriter{
@@ -265,6 +249,31 @@ func (srv *Server) handleSimpleQuery(ctx context.Context, cn SQLConnection) erro
 	}
 
 	return readyForQuery(cn, types.ServerIdle)
+}
+
+// runSimpleStatement executes one statement of a simple-query message and
+// writes its result. It reports false once it has written an ErrorResponse
+// for a failed or cancelled statement; a non-nil error means the connection
+// itself can no longer be written to.
+func (srv *Server) runSimpleStatement(ctx context.Context, cn SQLConnection, query string) (bool, error) {
+	fail := func(stmtErr error) (bool, error) {
+		return false, ErrorCode(cn, statementError(ctx, stmtErr))
+	}
+	if err := ctx.Err(); err != nil {
+		return fail(err)
+	}
+	rdr, err := cn.HandleSimpleQuery(ctx, query)
+	if err != nil {
+		return fail(err)
+	}
+	dw := &dataWriter{
+		ctx:    ctx,
+		client: cn,
+	}
+	if err = srv.writeSQLResultStream(rdr, dw, nil); err != nil {
+		return fail(err)
+	}
+	return true, dw.Complete(cn.GetDebugStr(), "OK")
 }
 
 func isEmptyQuery(query string) bool {
