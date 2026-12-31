@@ -129,6 +129,38 @@ func TestMaxConnectionsRejectsBeyondCapAndReleasesSlots(t *testing.T) {
 	}
 }
 
+func TestMaxConnectionsRejectionReachesClientThatSentStartup(t *testing.T) {
+	t.Parallel()
+	server, err := NewServer(SimpleQuery(func(context.Context, string, DataWriter) error { return nil }), MaxConnections(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := TListenAndServe(t, server)
+
+	held, err := net.Dial("tcp", address.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	holder := mock.NewClient(held)
+	holder.Handshake(t)
+	holder.Authenticate(t)
+	holder.ReadyForQuery(t)
+	defer holder.Close(t)
+
+	rejected, err := net.Dial("tcp", address.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rejected.Close()
+	client := mock.NewClient(rejected)
+	client.Handshake(t)
+	// Give the server time to close before the client reads, as a real client might.
+	time.Sleep(200 * time.Millisecond)
+	if code := readErrorCode(t, client); code != "53300" {
+		t.Fatalf("got SQLSTATE %q, want 53300", code)
+	}
+}
+
 func TestHandshakeTimeoutClosesSilentClients(t *testing.T) {
 	t.Parallel()
 	server, err := NewServer(SimpleQuery(func(context.Context, string, DataWriter) error { return nil }),

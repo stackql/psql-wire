@@ -18,6 +18,7 @@ import (
 const (
 	idleSessionTimeoutCode codes.Code = "57P05"
 	rejectWriteTimeout                = time.Second
+	rejectDrainLimit                  = 64 << 10
 )
 
 // errSessionDiscarded is returned after a request panicked: the session state can no longer be
@@ -83,11 +84,24 @@ func (srv *Server) release() {
 
 func (srv *Server) rejectConnection(conn net.Conn) {
 	defer conn.Close()
-	_ = conn.SetWriteDeadline(time.Now().Add(rejectWriteTimeout))
+	_ = conn.SetDeadline(time.Now().Add(rejectWriteTimeout))
 	err := psqlerr.WithSeverity(
 		psqlerr.WithCode(errors.New("sorry, too many clients already"), codes.TooManyConnections),
 		psqlerr.LevelFatal)
-	_ = ErrorCode(buffer.NewWriter(conn), err)
+	if ErrorCode(buffer.NewWriter(conn), err) != nil {
+		return
+	}
+	lingerClose(conn)
+}
+
+// lingerClose half-closes the connection and drains what the client already sent (typically its
+// startup packet). Closing with unread input makes the kernel reset the connection, and the client
+// can then discard the error response before reading it.
+func lingerClose(conn net.Conn) {
+	if half, ok := conn.(interface{ CloseWrite() error }); ok {
+		_ = half.CloseWrite()
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(conn, rejectDrainLimit))
 }
 
 // recoverConnection contains a panic raised while serving one connection so it cannot take the
